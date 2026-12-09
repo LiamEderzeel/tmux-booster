@@ -87,6 +87,30 @@ If both a config file and CLI arguments are provided, they are merged. The confi
 
 ---
 
+## Projects and worktrees
+
+Selecting a project in the main picker is worktree-aware. If the project or any of its git worktrees already has a tmux session, you are switched to the one you viewed most recently. Otherwise a new session is created at the project root. A project is shown as live (green) or attached (yellow) if any of its worktrees has a session, followed by the number of open sessions when there is more than one, e.g. `projects/app (2)`. Sessions are matched to a project by the directory they were started in, not by name.
+
+## Switching worktrees
+
+Inside a git repository (the main checkout or any of its worktrees), run:
+
+```bash
+tmux-booster worktrees
+```
+
+This lists every worktree of the current repository in the picker. Selecting one opens (or creates) a tmux session in that worktree. Linked worktrees are named `<repo>/<branch>`. The main checkout is named like in the project picker (`<parent>/<dir>`), so both share the same session. Detached worktrees use the short commit hash, and bare or prunable entries are skipped.
+
+To open it as a floating pane from tmux (tmux 3.8+), add this to `tmux.conf`:
+
+```
+bind P new-pane -O -B none -c "#{pane_current_path}" -x 80% -y 80% -X 10% -Y 10% "tmux-booster worktrees"
+```
+
+On older versions, use `display-popup -E -d "#{pane_current_path}" "tmux-booster worktrees"` instead.
+
+---
+
 ## Notes
 
 - Paths support `~` as a shorthand for your home directory.

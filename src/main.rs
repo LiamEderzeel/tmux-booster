@@ -1,4 +1,4 @@
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use console::{strip_ansi_codes, style};
 use serde::Deserialize;
 use skim::prelude::{Skim, SkimItemReader, SkimItemReaderOption, SkimOptionsBuilder};
@@ -11,6 +11,7 @@ use std::ffi::OsStr;
 use std::io::{self, Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
 use std::{env, fs};
 
 #[derive(Deserialize, Debug, Default)]
@@ -80,9 +81,19 @@ struct Cli {
 
     #[arg(
         long,
+        global = true,
         help = "use the external tv binary instead of the embedded skim picker"
     )]
     tv: bool,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// switch between the git worktrees of the repository in the current directory
+    Worktrees,
 }
 
 fn expand_tilde(path: &str) -> PathBuf {
@@ -97,7 +108,8 @@ fn expand_paths(paths: &[String]) -> Result<Vec<PathBuf>, Box<dyn Error>> {
         .iter()
         .map(|path| {
             let expanded = expand_tilde(path);
-            let metadata = fs::metadata(&expanded).map_err(|e| format!("{} {}", e, expanded.display()))?;
+            let metadata =
+                fs::metadata(&expanded).map_err(|e| format!("{} {}", e, expanded.display()))?;
             if !metadata.is_dir() {
                 return Err(format!("Not a directory {}", expanded.display()).into());
             }
@@ -110,7 +122,8 @@ fn list_subdirectories(directories: &[String]) -> Result<Vec<PathBuf>, Box<dyn E
     let mut paths = vec![];
     for directory in directories {
         let expanded = expand_tilde(directory);
-        let entries = fs::read_dir(&expanded).map_err(|e| format!("{} {}", e, expanded.display()))?; // better error message
+        let entries =
+            fs::read_dir(&expanded).map_err(|e| format!("{} {}", e, expanded.display()))?; // better error message
         paths.extend(
             entries
                 .filter_map(Result::ok)
@@ -135,19 +148,47 @@ fn tmux_is_attached() -> bool {
     env::var_os("TMUX").is_some()
 }
 
-fn tmux_list_sessions() -> Result<Vec<String>, Box<dyn Error>> {
+struct Session {
+    name: String,
+    path: PathBuf,
+    last_attached: u64,
+}
+
+fn parse_sessions(raw: &str) -> Vec<Session> {
+    raw.lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            // Empty for sessions that were never attached.
+            let last_attached = parts.next()?.parse().unwrap_or(0);
+            let path = PathBuf::from(parts.next()?);
+            let name = parts.next()?.to_string();
+            Some(Session {
+                name,
+                path,
+                last_attached,
+            })
+        })
+        .collect()
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn tmux_list_sessions() -> Result<Vec<Session>, Box<dyn Error>> {
     let output = Command::new("tmux")
-        .args(["list-session", "-F", "#S"])
+        .args([
+            "list-sessions",
+            "-F",
+            "#{session_last_attached}\t#{session_path}\t#S",
+        ])
         .output()?;
 
-    let raw_output = String::from_utf8_lossy(&output.stdout);
-    let res = raw_output
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
-        .collect::<Vec<String>>();
-
-    Ok(res)
+    let mut sessions = parse_sessions(&String::from_utf8_lossy(&output.stdout));
+    for session in &mut sessions {
+        session.path = canonical(&session.path);
+    }
+    Ok(sessions)
 }
 
 fn tmux_target_name(name: &str) -> String {
@@ -167,7 +208,10 @@ where
     command.args(args);
     let status = command.status()?;
     if !status.success() {
-        return Err(io::Error::other(format!("{:?} failed: {}", command, status)));
+        return Err(io::Error::other(format!(
+            "{:?} failed: {}",
+            command, status
+        )));
     }
     Ok(())
 }
@@ -192,34 +236,38 @@ fn tmux_attach_session(name: &str) -> io::Result<()> {
 }
 
 fn project_name(path: &Path) -> String {
-    let file_name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let file_name = |p: &Path| {
+        p.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    };
     let parent = path.parent().map(file_name).unwrap_or_default();
     format!("{}/{}", parent, file_name(path))
 }
 
-fn colorize_names(
-    names: Vec<String>,
-    live_sessions: &[String],
-    attach_session_name: &str,
-) -> Vec<String> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SessionState {
+    Attached,
+    Live,
+    Idle,
+}
+
+fn colorize_names(names: Vec<String>, states: &[SessionState]) -> Vec<String> {
     names
         .into_iter()
-        .map(|name| {
-            let target = tmux_target_name(&name);
+        .zip(states)
+        .map(|(name, state)| match state {
             // Force styling: console disables colors when stdout isn't a tty,
             // but these strings are fed to the picker, not printed directly.
-            if attach_session_name == target {
-                style(name).yellow().force_styling(true).to_string()
-            } else if live_sessions.contains(&target) {
-                style(name).green().force_styling(true).to_string()
-            } else {
-                name
-            }
+            SessionState::Attached => style(name).yellow().force_styling(true).to_string(),
+            SessionState::Live => style(name).green().force_styling(true).to_string(),
+            SessionState::Idle => name,
         })
         .collect()
 }
 
-fn select_with_tv(items: &[String]) -> Result<Option<String>, Box<dyn Error>> {
+fn select_with_tv(items: &[String], header: &str) -> Result<Option<String>, Box<dyn Error>> {
     // tv needs a --source-command for --ansi and friends to be accepted in
     // ad-hoc mode, but piped stdin takes precedence, so the command never runs.
     let mut child = Command::new("tv")
@@ -227,7 +275,7 @@ fn select_with_tv(items: &[String]) -> Result<Option<String>, Box<dyn Error>> {
         .arg("--source-command")
         .arg("echo placeholder")
         .arg("--input-header")
-        .arg("Projects")
+        .arg(header)
         .arg("--no-status-bar")
         .arg("--no-remote")
         .stdin(Stdio::piped())
@@ -254,9 +302,9 @@ fn select_with_tv(items: &[String]) -> Result<Option<String>, Box<dyn Error>> {
 const TV_LIKE_COLORS: &str =
     "border:8,header:2:bold,prompt:9:bold,info:9:italic,fg+:10,bg+:8,hl+:10,hl:12,normal:12,cursor:-1,selected:-1";
 
-fn select_with_skim(items: &[String]) -> Option<String> {
+fn select_with_skim(items: &[String], header: &str) -> Option<String> {
     let options = SkimOptionsBuilder::default()
-        .header("Projects")
+        .header(header)
         .border(BorderType::Rounded)
         .layout(TuiLayout::Reverse)
         .info(InfoDisplay::InlineRight)
@@ -265,7 +313,8 @@ fn select_with_skim(items: &[String]) -> Option<String> {
         .expect("failed to build skim options");
 
     let reader_option = SkimItemReaderOption::default().ansi(true).build();
-    let source = SkimItemReader::new(reader_option).of_bufread(Cursor::new(items.join("\n").into_bytes()));
+    let source =
+        SkimItemReader::new(reader_option).of_bufread(Cursor::new(items.join("\n").into_bytes()));
 
     let output = Skim::run_with(options, Some(source)).ok()?;
 
@@ -296,12 +345,205 @@ fn collect_projects(
     Ok(entries)
 }
 
+// Parses `git worktree list --porcelain` into (session name, path) pairs. The
+// main checkout is named like in the project picker so both share one session;
+// linked worktrees are named `<repo>/<branch>`.
+fn parse_worktrees(porcelain: &str) -> Vec<(String, PathBuf)> {
+    let mut repo = String::new();
+    let mut entries = vec![];
+
+    for (index, block) in porcelain.split("\n\n").enumerate() {
+        let mut path = None;
+        let mut label = None;
+        let mut skip = false;
+        for line in block.lines() {
+            if let Some(p) = line.strip_prefix("worktree ") {
+                path = Some(PathBuf::from(p));
+            } else if let Some(branch) = line.strip_prefix("branch ") {
+                label = Some(
+                    branch
+                        .strip_prefix("refs/heads/")
+                        .unwrap_or(branch)
+                        .to_string(),
+                );
+            } else if let Some(head) = line.strip_prefix("HEAD ") {
+                label.get_or_insert_with(|| head.chars().take(7).collect());
+            } else if line == "bare" || line.starts_with("prunable") {
+                skip = true;
+            }
+        }
+        let Some(path) = path else { continue };
+        if repo.is_empty() {
+            repo = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+        }
+        if let (false, Some(label)) = (skip, label) {
+            let name = if index == 0 {
+                project_name(&path)
+            } else {
+                format!("{}/{}", repo, label)
+            };
+            entries.push((name, path));
+        }
+    }
+    entries
+}
+
+fn list_worktrees(cwd: &Path) -> Result<Vec<(String, PathBuf)>, Box<dyn Error>> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+        .map_err(|e| format!("failed to run git: {}", e))?;
+    if !output.status.success() {
+        return Err("not inside a git repository".into());
+    }
+    Ok(parse_worktrees(&String::from_utf8_lossy(&output.stdout)))
+}
+
+// Directories whose sessions belong to a project: its root and all its git worktrees.
+fn project_directories(path: &Path) -> Vec<PathBuf> {
+    let worktrees = list_worktrees(path).unwrap_or_default();
+    std::iter::once(canonical(path))
+        .chain(worktrees.iter().map(|(_, worktree)| canonical(worktree)))
+        .collect()
+}
+
+fn sessions_in<'a>(directories: &[PathBuf], sessions: &'a [Session]) -> Vec<&'a Session> {
+    sessions
+        .iter()
+        .filter(|session| directories.contains(&session.path))
+        .collect()
+}
+
+fn latest_session<'a>(directories: &[PathBuf], sessions: &'a [Session]) -> Option<&'a Session> {
+    sessions_in(directories, sessions)
+        .into_iter()
+        .max_by_key(|session| session.last_attached)
+}
+
+fn session_state(directories: &[PathBuf], sessions: &[Session], attached: &str) -> SessionState {
+    let found = sessions_in(directories, sessions);
+    if found.iter().any(|session| session.name == attached) {
+        return SessionState::Attached;
+    }
+    if found.is_empty() {
+        return SessionState::Idle;
+    }
+    SessionState::Live
+}
+
+fn count_suffix(open_sessions: usize) -> String {
+    match open_sessions {
+        0 | 1 => String::new(),
+        n => format!(" ({})", n),
+    }
+}
+
+fn entry_directories(entries: &[(String, PathBuf)], with_worktrees: bool) -> Vec<Vec<PathBuf>> {
+    if !with_worktrees {
+        return entries
+            .iter()
+            .map(|(_, path)| vec![canonical(path)])
+            .collect();
+    }
+    // One git call per project; run them in parallel to keep the picker snappy.
+    thread::scope(|scope| {
+        let handles: Vec<_> = entries
+            .iter()
+            .map(|(_, path)| scope.spawn(|| project_directories(path)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("worktree lookup panicked"))
+            .collect()
+    })
+}
+
+// With `with_worktrees`, an entry owns the sessions of all its worktrees and
+// selecting it resumes the most recently viewed one.
+fn open_entry(
+    entries: &[(String, PathBuf)],
+    use_tv: bool,
+    header: &str,
+    with_worktrees: bool,
+) -> Result<(), Box<dyn Error>> {
+    let sessions = tmux_list_sessions()?;
+    let attached = tmux_attached_session_name()?;
+    let directories = entry_directories(entries, with_worktrees);
+    let states: Vec<SessionState> = directories
+        .iter()
+        .map(|dirs| session_state(dirs, &sessions, &attached))
+        .collect();
+    let names: Vec<String> = entries.iter().map(|(name, _)| name.clone()).collect();
+    let suffixes: Vec<String> = directories
+        .iter()
+        .map(|dirs| match with_worktrees {
+            true => count_suffix(sessions_in(dirs, &sessions).len()),
+            false => String::new(),
+        })
+        .collect();
+    // The count stays uncolored; only the name carries the session state color.
+    let display_options: Vec<String> = colorize_names(names.clone(), &states)
+        .into_iter()
+        .zip(&suffixes)
+        .map(|(colored, suffix)| format!("{}{}", colored, suffix))
+        .collect();
+    let labels: Vec<String> = names
+        .iter()
+        .zip(&suffixes)
+        .map(|(name, suffix)| format!("{}{}", name, suffix))
+        .collect();
+    let selection = if use_tv {
+        select_with_tv(&display_options, header)?
+    } else {
+        select_with_skim(&display_options, header)
+    };
+    let Some(selection) = selection else {
+        eprintln!("no selection made");
+        std::process::exit(1);
+    };
+
+    let clean_selection = strip_ansi_codes(&selection);
+
+    let Some(index) = labels.iter().position(|label| *label == clean_selection) else {
+        eprintln!("no index found for selected option");
+        std::process::exit(1)
+    };
+    let (name, path) = &entries[index];
+
+    let target = match latest_session(&directories[index], &sessions) {
+        Some(session) => session.name.clone(),
+        None => {
+            tmux_create_session(name, path)?;
+            tmux_target_name(name)
+        }
+    };
+
+    if tmux_is_attached() {
+        tmux_switch_session(&target)?;
+    } else {
+        tmux_attach_session(&target)?;
+    }
+
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
     let config = load_config();
 
     // Bool flags: true in either config or CLI wins
     let use_tv = config.tv || cli.tv;
+
+    if let Some(Commands::Worktrees) = cli.command {
+        let entries = list_worktrees(&env::current_dir()?)?;
+        return open_entry(&entries, use_tv, "Worktrees", false);
+    }
 
     // Merge: config provides the base, CLI args are appended
     let directories: Vec<String> = config
@@ -317,43 +559,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .collect();
 
     let entries = collect_projects(&directories, &projects)?;
-
-    let live_sessions = tmux_list_sessions()?;
-    let attach_session_name = tmux_attached_session_name()?;
-    let names: Vec<String> = entries.iter().map(|(name, _)| name.clone()).collect();
-    let display_options = colorize_names(names, &live_sessions, &attach_session_name);
-    let selection = if use_tv {
-        select_with_tv(&display_options)?
-    } else {
-        select_with_skim(&display_options)
-    };
-    let Some(selection) = selection else {
-        eprintln!("no selection made");
-        std::process::exit(1);
-    };
-
-    let clean_selection = strip_ansi_codes(&selection);
-
-    let Some((project_name, project_path)) =
-        entries.iter().find(|(name, _)| *name == clean_selection)
-    else {
-        eprintln!("no index found for selected option");
-        std::process::exit(1)
-    };
-
-    let is_attached = tmux_is_attached();
-
-    if !live_sessions.contains(&tmux_target_name(project_name)) {
-        tmux_create_session(project_name, project_path)?;
-    }
-
-    if is_attached {
-        tmux_switch_session(project_name)?;
-    } else {
-        tmux_attach_session(project_name)?;
-    }
-
-    Ok(())
+    open_entry(&entries, use_tv, "Projects", true)
 }
 
 #[cfg(test)]
@@ -362,7 +568,10 @@ mod tests {
 
     #[test]
     fn project_name_uses_parent_and_file_name() {
-        assert_eq!(project_name(Path::new("/home/me/projects/app")), "projects/app");
+        assert_eq!(
+            project_name(Path::new("/home/me/projects/app")),
+            "projects/app"
+        );
         assert_eq!(project_name(Path::new("/home/me/dotfiles/")), "me/dotfiles");
     }
 
@@ -394,22 +603,93 @@ mod tests {
     fn colorize_names_marks_attached_and_live_sessions() {
         let names = vec![
             "a/attached".to_string(),
-            "a/live.dot".to_string(),
+            "a/live".to_string(),
             "a/idle".to_string(),
         ];
-        let live = vec!["a/attached".to_string(), "a/live_dot".to_string()];
+        let states = [
+            SessionState::Attached,
+            SessionState::Live,
+            SessionState::Idle,
+        ];
 
-        let colored = colorize_names(names.clone(), &live, "a/attached");
+        let colored = colorize_names(names.clone(), &states);
 
-        assert_eq!(colored[0], style("a/attached").yellow().force_styling(true).to_string());
-        assert_eq!(colored[1], style("a/live.dot").green().force_styling(true).to_string());
+        assert_eq!(
+            colored[0],
+            style("a/attached").yellow().force_styling(true).to_string()
+        );
+        assert_eq!(
+            colored[1],
+            style("a/live").green().force_styling(true).to_string()
+        );
         assert_eq!(colored[2], "a/idle");
-        assert_ne!(colored[0], names[0]);
-        assert_ne!(colored[1], names[1]);
         // The selection is matched back to a project after stripping colors.
         for (colored, name) in colored.iter().zip(&names) {
             assert_eq!(strip_ansi_codes(colored), name.as_str());
         }
+    }
+
+    #[test]
+    fn parse_sessions_reads_fields_and_defaults_never_attached() {
+        let sessions = parse_sessions("1700\t/r/app\tr/app\n\t/r/other\tr/other\n");
+
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(
+            (sessions[0].last_attached, sessions[0].name.as_str()),
+            (1700, "r/app")
+        );
+        assert_eq!(sessions[1].last_attached, 0);
+        assert_eq!(sessions[1].path, PathBuf::from("/r/other"));
+    }
+
+    fn session(name: &str, path: &str, last_attached: u64) -> Session {
+        Session {
+            name: name.into(),
+            path: PathBuf::from(path),
+            last_attached,
+        }
+    }
+
+    #[test]
+    fn latest_session_picks_most_recently_viewed_worktree() {
+        let dirs = vec![
+            PathBuf::from("/r/app"),
+            PathBuf::from("/r/app/.worktrees/x"),
+        ];
+        let sessions = vec![
+            session("r/app", "/r/app", 10),
+            session("app/x", "/r/app/.worktrees/x", 20),
+            session("r/other", "/r/other", 99),
+        ];
+
+        assert_eq!(latest_session(&dirs, &sessions).unwrap().name, "app/x");
+        assert!(latest_session(&[PathBuf::from("/r/none")], &sessions).is_none());
+    }
+
+    #[test]
+    fn count_suffix_only_shows_multiple_open_sessions() {
+        assert_eq!(count_suffix(0), "");
+        assert_eq!(count_suffix(1), "");
+        assert_eq!(count_suffix(3), " (3)");
+    }
+
+    #[test]
+    fn session_state_distinguishes_attached_live_and_idle() {
+        let dirs = vec![PathBuf::from("/r/app"), PathBuf::from("/r/app-x")];
+        let sessions = vec![session("app/x", "/r/app-x", 1)];
+
+        assert_eq!(
+            session_state(&dirs, &sessions, "app/x"),
+            SessionState::Attached
+        );
+        assert_eq!(
+            session_state(&dirs, &sessions, "elsewhere"),
+            SessionState::Live
+        );
+        assert_eq!(
+            session_state(&[PathBuf::from("/r/none")], &sessions, "x"),
+            SessionState::Idle
+        );
     }
 
     // Creates an empty, unique scratch directory under the system temp dir.
@@ -476,5 +756,67 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn parse_worktrees_names_main_linked_and_detached() {
+        let porcelain = "worktree /r/app\nHEAD aaaaaaaaaaaa\nbranch refs/heads/main\n\n\
+worktree /r/app-x\nHEAD bbbbbbbbbbbb\nbranch refs/heads/feat/x\n\n\
+worktree /r/app-d\nHEAD cccccccccccc\ndetached\n";
+
+        assert_eq!(
+            parse_worktrees(porcelain),
+            vec![
+                ("r/app".to_string(), PathBuf::from("/r/app")),
+                ("app/feat/x".to_string(), PathBuf::from("/r/app-x")),
+                ("app/ccccccc".to_string(), PathBuf::from("/r/app-d")),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_worktrees_skips_bare_and_prunable() {
+        let porcelain = "worktree /r/app.git\nbare\n\n\
+worktree /r/gone\nHEAD aaaaaaaaaaaa\nbranch refs/heads/gone\nprunable gitdir file points to non-existent location\n\n\
+worktree /r/ok\nHEAD bbbbbbbbbbbb\nbranch refs/heads/ok\n";
+
+        assert_eq!(
+            parse_worktrees(porcelain),
+            vec![("app.git/ok".to_string(), PathBuf::from("/r/ok"))]
+        );
+    }
+
+    #[test]
+    fn list_worktrees_reads_a_real_repository() {
+        let root = scratch_dir("worktrees");
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["commit", "--allow-empty", "-m", "init"]);
+        let linked = root.join("linked");
+        git(
+            &repo,
+            &["worktree", "add", "-b", "feat/x", linked.to_str().unwrap()],
+        );
+
+        let from_linked = list_worktrees(&linked).unwrap();
+        let outside = list_worktrees(&root);
+        let names: Vec<_> = from_linked.iter().map(|(n, _)| n.as_str()).collect();
+        fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(names, [project_name(&repo).as_str(), "repo/feat/x"]);
+        assert!(outside.is_err());
     }
 }
