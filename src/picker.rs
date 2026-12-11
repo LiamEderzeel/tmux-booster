@@ -35,7 +35,8 @@ struct Picker<'a> {
     query: String,
     matcher: Matcher,
     matches: Vec<Match>,
-    list: ListState,
+    selected: usize,
+    offset: usize,
     page: usize,
 }
 
@@ -49,6 +50,8 @@ fn rank(matcher: &mut Matcher, plain: &[String], query: &str) -> Vec<Match> {
         .filter_map(|(index, item)| {
             let mut positions = Vec::new();
             let score = pattern.indices(Utf32Str::new(item, &mut buf), matcher, &mut positions)?;
+            positions.sort_unstable();
+            positions.dedup();
             Some((score, Match { index, positions }))
         })
         .collect();
@@ -66,30 +69,37 @@ fn visible_tail(query: &str, width: usize) -> &str {
     &query[start..]
 }
 
-// Splits styled text per character so matched ones can be highlighted.
+// Marks the matched characters (sorted char offsets), merging neighbours that
+// share a style into one span.
 fn highlight(text: Text<'static>, positions: &[u32]) -> Text<'static> {
     let hit = Style::new().fg(BLUE).add_modifier(Modifier::BOLD);
     let lines = text.lines.into_iter().map(|line| {
         let style = line.style;
         let mut offset = 0u32;
-        let spans: Vec<Span> = line
-            .spans
-            .into_iter()
-            .flat_map(|span| {
-                let base = span.style;
-                span.content
-                    .chars()
-                    .map(|c| {
-                        let matched = positions.contains(&offset);
-                        offset += 1;
-                        Span::styled(c.to_string(), if matched { base.patch(hit) } else { base })
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        let mut spans: Vec<Span> = Vec::new();
+        for span in line.spans {
+            let mut run = String::new();
+            let mut run_matched = false;
+            for c in span.content.chars() {
+                let matched = positions.binary_search(&offset).is_ok();
+                offset += 1;
+                if matched != run_matched && !run.is_empty() {
+                    spans.push(styled_run(&mut run, span.style, run_matched.then_some(hit)));
+                }
+                run_matched = matched;
+                run.push(c);
+            }
+            if !run.is_empty() {
+                spans.push(styled_run(&mut run, span.style, run_matched.then_some(hit)));
+            }
+        }
         Line::from(spans).style(style)
     });
     Text::from_iter(lines)
+}
+
+fn styled_run(run: &mut String, base: Style, hit: Option<Style>) -> Span<'static> {
+    Span::styled(std::mem::take(run), hit.map_or(base, |hit| base.patch(hit)))
 }
 
 impl<'a> Picker<'a> {
@@ -105,7 +115,8 @@ impl<'a> Picker<'a> {
             title,
             query: String::new(),
             matcher: Matcher::new(Config::DEFAULT),
-            list: ListState::default(),
+            selected: 0,
+            offset: 0,
             page: 10,
         };
         picker.refilter();
@@ -114,20 +125,17 @@ impl<'a> Picker<'a> {
 
     fn refilter(&mut self) {
         self.matches = rank(&mut self.matcher, &self.plain, &self.query);
-        self.list.select((!self.matches.is_empty()).then_some(0));
+        self.selected = 0;
+        self.offset = 0;
     }
 
     fn move_selection(&mut self, delta: isize) {
-        let Some(current) = self.list.selected() else {
-            return;
-        };
-        let last = self.matches.len() as isize - 1;
-        self.list
-            .select(Some((current as isize + delta).clamp(0, last) as usize));
+        let last = self.matches.len().saturating_sub(1) as isize;
+        self.selected = (self.selected as isize + delta).clamp(0, last) as usize;
     }
 
     fn selected_item(&self) -> Option<String> {
-        let index = self.matches.get(self.list.selected()?)?.index;
+        let index = self.matches.get(self.selected)?.index;
         Some(self.items[index].clone())
     }
 
@@ -163,9 +171,17 @@ impl<'a> Picker<'a> {
         self.page = list_area.height.max(1) as usize;
         frame.render_widget(results, results_area);
 
+        // Only the visible window is styled; scrolling is tracked by hand so the
+        // list never needs every match as a row.
+        let height = list_area.height.max(1) as usize;
+        self.offset = self
+            .offset
+            .clamp((self.selected + 1).saturating_sub(height), self.selected);
         let rows: Vec<ListItem> = self
             .matches
             .iter()
+            .skip(self.offset)
+            .take(height)
             .map(|m| {
                 let text = self.items[m.index]
                     .as_str()
@@ -177,7 +193,9 @@ impl<'a> Picker<'a> {
         let list = List::new(rows)
             .highlight_symbol("> ")
             .highlight_style(Style::new().fg(BRIGHT_GREEN).bg(BORDER));
-        frame.render_stateful_widget(list, list_area, &mut self.list);
+        let mut state = ListState::default()
+            .with_selected((!self.matches.is_empty()).then(|| self.selected - self.offset));
+        frame.render_stateful_widget(list, list_area, &mut state);
     }
 
     // Returns Some(result) once the user has chosen or aborted; Enter without a
@@ -343,5 +361,31 @@ mod tests {
         assert_eq!(visible_tail("abcdef", 3), "def");
         assert_eq!(visible_tail("abc", 10), "abc");
         assert_eq!(visible_tail("héllo", 4), "éllo");
+    }
+
+    #[test]
+    fn highlight_merges_adjacent_characters_into_runs() {
+        let text = highlight(Text::raw("abcd"), &[1, 2]);
+        let spans: Vec<&str> = text.lines[0]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(spans, vec!["a", "bc", "d"]);
+    }
+
+    #[test]
+    fn selection_stays_inside_the_scrolled_window() {
+        let items: Vec<String> = (0..30).map(|n| format!("item{n}")).collect();
+        let mut picker = Picker::new(&items, "t");
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(20, 8)).unwrap();
+        for _ in 0..12 {
+            picker.move_selection(1);
+            terminal.draw(|frame| picker.draw(frame)).unwrap();
+            let height = picker.page;
+            assert!((picker.offset..picker.offset + height).contains(&picker.selected));
+        }
+        assert!(picker.offset > 0);
     }
 }
