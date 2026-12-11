@@ -56,6 +56,16 @@ fn rank(matcher: &mut Matcher, plain: &[String], query: &str) -> Vec<Match> {
     scored.into_iter().map(|(_, m)| m).collect()
 }
 
+// The end of the query that fits in `width` columns, so the cursor stays visible.
+fn visible_tail(query: &str, width: usize) -> &str {
+    let skip = query.chars().count().saturating_sub(width);
+    let start = query
+        .char_indices()
+        .nth(skip)
+        .map_or(query.len(), |(i, _)| i);
+    &query[start..]
+}
+
 // Splits styled text per character so matched ones can be highlighted.
 fn highlight(text: Text<'static>, positions: &[u32]) -> Text<'static> {
     let hit = Style::new().fg(BLUE).add_modifier(Modifier::BOLD);
@@ -136,7 +146,8 @@ impl<'a> Picker<'a> {
         ));
         let prompt_area = search.inner(search_area);
         frame.render_widget(search, search_area);
-        let prompt = Line::from(vec!["> ".fg(RED).bold(), self.query.as_str().into()]);
+        let query = visible_tail(&self.query, prompt_area.width.saturating_sub(2) as usize);
+        let prompt = Line::from(vec!["> ".fg(RED).bold(), query.into()]);
         let cursor_x = prompt_area.x + prompt.width() as u16;
         frame.render_widget(prompt, prompt_area);
         frame.set_cursor_position(Position::new(cursor_x, prompt_area.y));
@@ -325,5 +336,12 @@ mod tests {
         let mut picker = Picker::new(&items, "t");
         press(&mut picker, KeyCode::Char('b'), KeyModifiers::ALT);
         assert_eq!(picker.query, "");
+    }
+
+    #[test]
+    fn visible_tail_keeps_the_end_of_long_queries() {
+        assert_eq!(visible_tail("abcdef", 3), "def");
+        assert_eq!(visible_tail("abc", 10), "abc");
+        assert_eq!(visible_tail("héllo", 4), "éllo");
     }
 }
