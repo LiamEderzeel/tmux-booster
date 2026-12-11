@@ -388,4 +388,74 @@ mod tests {
         }
         assert!(picker.offset > 0);
     }
+
+    #[test]
+    fn escape_and_ctrl_c_abort() {
+        let items = plain(&["alpha"]);
+        let mut picker = Picker::new(&items, "t");
+        assert_eq!(
+            press(&mut picker, KeyCode::Esc, KeyModifiers::NONE),
+            Some(None)
+        );
+        assert_eq!(
+            press(&mut picker, KeyCode::Char('c'), KeyModifiers::CONTROL),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn backspace_removes_the_last_character() {
+        let items = plain(&["alpha"]);
+        let mut picker = Picker::new(&items, "t");
+        type_query(&mut picker, "alx");
+        press(&mut picker, KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!(picker.query, "al");
+    }
+
+    #[test]
+    fn ctrl_u_clears_and_ctrl_w_deletes_the_last_word() {
+        let items = plain(&["alpha"]);
+        let mut picker = Picker::new(&items, "t");
+        type_query(&mut picker, "foo bar");
+        press(&mut picker, KeyCode::Char('w'), KeyModifiers::CONTROL);
+        assert_eq!(picker.query, "foo ");
+        press(&mut picker, KeyCode::Char('w'), KeyModifiers::CONTROL);
+        assert_eq!(picker.query, "");
+        type_query(&mut picker, "foo bar");
+        press(&mut picker, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert_eq!(picker.query, "");
+    }
+
+    #[test]
+    fn selection_moves_with_ctrl_keys_and_clamps_at_the_ends() {
+        let items = plain(&["a1", "a2", "a3"]);
+        let mut picker = Picker::new(&items, "t");
+        press(&mut picker, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        assert_eq!(picker.selected, 0);
+        for _ in 0..5 {
+            press(&mut picker, KeyCode::Char('j'), KeyModifiers::CONTROL);
+        }
+        assert_eq!(picker.selected, 2);
+        press(&mut picker, KeyCode::Char('p'), KeyModifiers::CONTROL);
+        assert_eq!(picker.selected, 1);
+    }
+
+    #[test]
+    fn selected_item_follows_the_filtered_ranking() {
+        let items = plain(&["settings/backup", "tmux-booster"]);
+        let mut picker = Picker::new(&items, "t");
+        type_query(&mut picker, "tb");
+        assert_eq!(picker.selected_item().as_deref(), Some("tmux-booster"));
+        press(&mut picker, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(picker.selected_item().as_deref(), Some("settings/backup"));
+    }
+
+    #[test]
+    fn editing_the_query_resets_the_selection() {
+        let items = plain(&["a1", "a2", "a3"]);
+        let mut picker = Picker::new(&items, "t");
+        press(&mut picker, KeyCode::Down, KeyModifiers::NONE);
+        type_query(&mut picker, "a");
+        assert_eq!(picker.selected, 0);
+    }
 }
