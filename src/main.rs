@@ -14,10 +14,6 @@ use select::{colorize, pick};
 use std::env;
 use std::error::Error;
 use std::path::PathBuf;
-use tmux::{
-    run_tmux, tmux_attach_session, tmux_attached_session_name, tmux_create_session,
-    tmux_is_attached, tmux_list_sessions, tmux_list_windows, tmux_switch_session, tmux_target_name,
-};
 
 #[derive(Parser)]
 #[command(
@@ -77,7 +73,7 @@ enum Commands {
 }
 
 fn select_window(use_tv: bool) -> Result<(), Box<dyn Error>> {
-    let windows = tmux_list_windows()?;
+    let windows = tmux::list_windows()?;
     let options: Vec<String> = windows
         .iter()
         .map(|w| {
@@ -89,7 +85,7 @@ fn select_window(use_tv: bool) -> Result<(), Box<dyn Error>> {
         })
         .collect();
     let index = pick(&options, "Windows", use_tv)?;
-    run_tmux(["select-window", "-t", &format!(":{}", windows[index].index)])?;
+    tmux::run(["select-window", "-t", &format!(":{}", windows[index].index)])?;
     Ok(())
 }
 
@@ -101,8 +97,8 @@ fn open_entry(
     header: &str,
     with_worktrees: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let sessions = tmux_list_sessions()?;
-    let attached = tmux_attached_session_name()?;
+    let sessions = tmux::list_sessions()?;
+    let attached = tmux::attached_session_name()?;
     let entries = into_entries(pairs, with_worktrees);
     let options: Vec<String> = entries
         .iter()
@@ -125,15 +121,15 @@ fn open_entry(
     let target = match latest_session(directories, &sessions) {
         Some(session) => session.name.clone(),
         None => {
-            tmux_create_session(name, path)?;
-            tmux_target_name(name)
+            tmux::create_session(name, path)?;
+            tmux::target_name(name)
         }
     };
 
-    if tmux_is_attached() {
-        tmux_switch_session(&target)?;
+    if tmux::is_attached() {
+        tmux::switch_session(&target)?;
     } else {
-        tmux_attach_session(&target)?;
+        tmux::attach_session(&target)?;
     }
 
     Ok(())

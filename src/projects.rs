@@ -66,6 +66,30 @@ pub fn collect_projects(
     Ok(entries)
 }
 
+// Parses one porcelain block into (path, branch or short HEAD). Bare and
+// prunable worktrees yield no label.
+fn parse_worktree_block(block: &str) -> Option<(PathBuf, Option<String>)> {
+    let mut path = None;
+    let mut label = None;
+    for line in block.lines() {
+        if let Some(p) = line.strip_prefix("worktree ") {
+            path = Some(PathBuf::from(p));
+        } else if let Some(branch) = line.strip_prefix("branch ") {
+            label = Some(
+                branch
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(branch)
+                    .to_string(),
+            );
+        } else if let Some(head) = line.strip_prefix("HEAD ") {
+            label.get_or_insert_with(|| head.chars().take(7).collect());
+        } else if line == "bare" || line.starts_with("prunable") {
+            return path.map(|path| (path, None));
+        }
+    }
+    path.map(|path| (path, label))
+}
+
 // Parses `git worktree list --porcelain` into (session name, path) pairs. The
 // main checkout is named like in the project picker so both share one session;
 // linked worktrees are named `<repo>/<branch>`.
@@ -74,26 +98,9 @@ fn parse_worktrees(porcelain: &str) -> Vec<(String, PathBuf)> {
     let mut entries = vec![];
 
     for (index, block) in porcelain.split("\n\n").enumerate() {
-        let mut path = None;
-        let mut label = None;
-        let mut skip = false;
-        for line in block.lines() {
-            if let Some(p) = line.strip_prefix("worktree ") {
-                path = Some(PathBuf::from(p));
-            } else if let Some(branch) = line.strip_prefix("branch ") {
-                label = Some(
-                    branch
-                        .strip_prefix("refs/heads/")
-                        .unwrap_or(branch)
-                        .to_string(),
-                );
-            } else if let Some(head) = line.strip_prefix("HEAD ") {
-                label.get_or_insert_with(|| head.chars().take(7).collect());
-            } else if line == "bare" || line.starts_with("prunable") {
-                skip = true;
-            }
-        }
-        let Some(path) = path else { continue };
+        let Some((path, label)) = parse_worktree_block(block) else {
+            continue;
+        };
         if repo.is_empty() {
             repo = path
                 .file_name()
@@ -101,14 +108,12 @@ fn parse_worktrees(porcelain: &str) -> Vec<(String, PathBuf)> {
                 .to_string_lossy()
                 .into_owned();
         }
-        if let (false, Some(label)) = (skip, label) {
-            let name = if index == 0 {
-                project_name(&path)
-            } else {
-                format!("{}/{}", repo, label)
-            };
-            entries.push((name, path));
-        }
+        let Some(label) = label else { continue };
+        let name = match index {
+            0 => project_name(&path),
+            _ => format!("{repo}/{label}"),
+        };
+        entries.push((name, path));
     }
     entries
 }

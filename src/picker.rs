@@ -172,15 +172,14 @@ impl<'a> Picker<'a> {
 
         // Only the visible window is styled; scrolling is tracked by hand so the
         // list never needs every match as a row.
-        let height = list_area.height.max(1) as usize;
         self.offset = self
             .offset
-            .clamp((self.selected + 1).saturating_sub(height), self.selected);
+            .clamp((self.selected + 1).saturating_sub(self.page), self.selected);
         let rows: Vec<ListItem> = self
             .matches
             .iter()
             .skip(self.offset)
-            .take(height)
+            .take(self.page)
             .map(|m| {
                 let text = self.items[m.index]
                     .as_str()

@@ -6,17 +6,21 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub fn tmux_attached_session_name() -> Result<String, Box<dyn Error>> {
+pub fn attached_session_name() -> Result<String, Box<dyn Error>> {
     // tmux display-message -p '#S'
     let output = Command::new("tmux")
         .args(["display-message", "-p", "#S"])
         .output()?;
+    // Outside of tmux there is no current session.
+    if !output.status.success() {
+        return Ok(String::new());
+    }
 
     let raw_output = String::from_utf8_lossy(&output.stdout);
     Ok(raw_output.trim_end_matches(['\r', '\n']).to_string())
 }
 
-pub fn tmux_is_attached() -> bool {
+pub fn is_attached() -> bool {
     env::var_os("TMUX").is_some()
 }
 
@@ -43,7 +47,7 @@ fn parse_sessions(raw: &str) -> Vec<Session> {
         .collect()
 }
 
-pub fn tmux_list_sessions() -> Result<Vec<Session>, Box<dyn Error>> {
+pub fn list_sessions() -> Result<Vec<Session>, Box<dyn Error>> {
     let output = Command::new("tmux")
         .args([
             "list-sessions",
@@ -51,6 +55,10 @@ pub fn tmux_list_sessions() -> Result<Vec<Session>, Box<dyn Error>> {
             "#{session_last_attached}\t#{session_path}\t#S",
         ])
         .output()?;
+    // Without a running server there are no sessions.
+    if !output.status.success() {
+        return Ok(vec![]);
+    }
 
     let mut sessions = parse_sessions(&String::from_utf8_lossy(&output.stdout));
     for session in &mut sessions {
@@ -59,7 +67,7 @@ pub fn tmux_list_sessions() -> Result<Vec<Session>, Box<dyn Error>> {
     Ok(sessions)
 }
 
-pub fn tmux_target_name(name: &str) -> String {
+pub fn target_name(name: &str) -> String {
     // tmux uses '.' as the session:window.pane separator, so a literal dot in
     // a session name breaks target lookups (e.g. switch/attach) even though
     // session creation accepts it. Sanitize consistently everywhere a tmux
@@ -67,7 +75,7 @@ pub fn tmux_target_name(name: &str) -> String {
     name.replace('.', "_")
 }
 
-pub fn run_tmux<I, S>(args: I) -> io::Result<()>
+pub fn run<I, S>(args: I) -> io::Result<()>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
@@ -84,9 +92,9 @@ where
     Ok(())
 }
 
-pub fn tmux_create_session(name: &str, path: &Path) -> io::Result<()> {
-    let tmux_name = tmux_target_name(name);
-    run_tmux([
+pub fn create_session(name: &str, path: &Path) -> io::Result<()> {
+    let tmux_name = target_name(name);
+    run([
         OsStr::new("new-session"),
         OsStr::new("-ds"),
         OsStr::new(&tmux_name),
@@ -95,12 +103,12 @@ pub fn tmux_create_session(name: &str, path: &Path) -> io::Result<()> {
     ])
 }
 
-pub fn tmux_switch_session(name: &str) -> io::Result<()> {
-    run_tmux(["switch-client", "-t", &tmux_target_name(name)])
+pub fn switch_session(name: &str) -> io::Result<()> {
+    run(["switch-client", "-t", &target_name(name)])
 }
 
-pub fn tmux_attach_session(name: &str) -> io::Result<()> {
-    run_tmux(["attach", "-t", &tmux_target_name(name)])
+pub fn attach_session(name: &str) -> io::Result<()> {
+    run(["attach", "-t", &target_name(name)])
 }
 
 pub struct Window {
@@ -109,7 +117,7 @@ pub struct Window {
     pub active: bool,
 }
 
-pub fn tmux_list_windows() -> Result<Vec<Window>, Box<dyn Error>> {
+pub fn list_windows() -> Result<Vec<Window>, Box<dyn Error>> {
     let output = Command::new("tmux")
         .args([
             "list-windows",
@@ -142,8 +150,8 @@ mod tests {
 
     #[test]
     fn tmux_target_name_replaces_dots() {
-        assert_eq!(tmux_target_name("work/my.app"), "work/my_app");
-        assert_eq!(tmux_target_name("work/app"), "work/app");
+        assert_eq!(target_name("work/my.app"), "work/my_app");
+        assert_eq!(target_name("work/app"), "work/app");
     }
 
     #[test]
