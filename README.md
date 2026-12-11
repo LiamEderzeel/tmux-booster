@@ -38,7 +38,7 @@ project_paths = [
 
 ### `tv`
 
-tmux-booster picks projects using an embedded [skim](https://github.com/skim-rs/skim) fuzzy finder by default. Set this to use the external [`tv`](https://github.com/alexpasmantier/television) binary instead (must be installed separately and available on `PATH`).
+tmux-booster picks projects using a built-in fuzzy finder (ratatui, with the title in the border) by default. Set this to use the external [`tv`](https://github.com/alexpasmantier/television) binary instead (must be installed separately and available on `PATH`).
 
 ```toml
 tv = true
