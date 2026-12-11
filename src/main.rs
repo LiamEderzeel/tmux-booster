@@ -92,6 +92,8 @@ struct Cli {
 enum Commands {
     /// switch between the git worktrees of the repository in the current directory
     Worktrees,
+    /// switch between the windows of the current tmux session
+    Windows,
 }
 
 fn expand_tilde(path: &str) -> PathBuf {
@@ -231,6 +233,67 @@ fn tmux_switch_session(name: &str) -> io::Result<()> {
 
 fn tmux_attach_session(name: &str) -> io::Result<()> {
     run_tmux(["attach", "-t", &tmux_target_name(name)])
+}
+
+struct Window {
+    index: String,
+    name: String,
+    active: bool,
+}
+
+fn parse_windows(raw: &str) -> Vec<Window> {
+    raw.lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            Some(Window {
+                index: parts.next()?.to_string(),
+                active: parts.next()? == "1",
+                name: parts.next()?.to_string(),
+            })
+        })
+        .collect()
+}
+
+fn select_window(use_tv: bool) -> Result<(), Box<dyn Error>> {
+    let output = Command::new("tmux")
+        .args([
+            "list-windows",
+            "-F",
+            "#{window_index}\t#{window_active}\t#{window_name}",
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err("tmux list-windows failed (are you inside tmux?)".into());
+    }
+    let windows = parse_windows(&String::from_utf8_lossy(&output.stdout));
+    let labels: Vec<String> = windows
+        .iter()
+        .map(|w| format!("{}: {}", w.index, w.name))
+        .collect();
+    let states: Vec<SessionState> = windows
+        .iter()
+        .map(|w| match w.active {
+            true => SessionState::Attached,
+            false => SessionState::Idle,
+        })
+        .collect();
+    let options = colorize_names(labels.clone(), &states);
+    let selection = if use_tv {
+        select_with_tv(&options, "Windows")?
+    } else {
+        picker::select(&options, "Windows")?
+    };
+    let Some(selection) = selection else {
+        eprintln!("no selection made");
+        std::process::exit(1);
+    };
+    let clean_selection = strip_ansi_codes(&selection);
+    let Some(index) = labels.iter().position(|label| *label == clean_selection) else {
+        eprintln!("no index found for selected option");
+        std::process::exit(1)
+    };
+    run_tmux(["select-window", "-t", &format!(":{}", windows[index].index)])?;
+    Ok(())
 }
 
 fn project_name(path: &Path) -> String {
@@ -506,6 +569,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Bool flags: true in either config or CLI wins
     let use_tv = config.tv || cli.tv;
 
+    if let Some(Commands::Windows) = cli.command {
+        return select_window(use_tv);
+    }
+
     if let Some(Commands::Worktrees) = cli.command {
         let entries = list_worktrees(&env::current_dir()?)?;
         return open_entry(&entries, use_tv, "Worktrees", false);
@@ -630,6 +697,16 @@ mod tests {
 
         assert_eq!(latest_session(&dirs, &sessions).unwrap().name, "app/x");
         assert!(latest_session(&[PathBuf::from("/r/none")], &sessions).is_none());
+    }
+
+    #[test]
+    fn parse_windows_reads_fields_and_keeps_tabs_in_names() {
+        let windows = parse_windows("0\t0\tzsh\n1\t1\tvim\tx\nbad\n");
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].index, "0");
+        assert!(!windows[0].active);
+        assert_eq!(windows[1].name, "vim\tx");
+        assert!(windows[1].active);
     }
 
     #[test]

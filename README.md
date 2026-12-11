@@ -109,6 +109,16 @@ bind P new-pane -O -B none -c "#{pane_current_path}" -x 80% -y 80% -X 10% -Y 10%
 
 On older versions, use `display-popup -E -d "#{pane_current_path}" "tmux-booster worktrees"` instead.
 
+## Switching windows
+
+Inside tmux, run:
+
+```
+tmux-booster windows
+```
+
+This lists the windows of the current session in the picker, with the active window in yellow. Selecting one switches to it. To bind it, use `bind w display-popup -E "tmux-booster windows"` (or the `new-pane` form above).
+
 ---
 
 ## Notes
