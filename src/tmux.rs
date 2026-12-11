@@ -109,7 +109,21 @@ pub struct Window {
     pub active: bool,
 }
 
-pub fn parse_windows(raw: &str) -> Vec<Window> {
+pub fn tmux_list_windows() -> Result<Vec<Window>, Box<dyn Error>> {
+    let output = Command::new("tmux")
+        .args([
+            "list-windows",
+            "-F",
+            "#{window_index}\t#{window_active}\t#{window_name}",
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err("tmux list-windows failed (are you inside tmux?)".into());
+    }
+    Ok(parse_windows(&String::from_utf8_lossy(&output.stdout)))
+}
+
+fn parse_windows(raw: &str) -> Vec<Window> {
     raw.lines()
         .filter_map(|line| {
             let mut parts = line.splitn(3, '\t');
