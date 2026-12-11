@@ -1,14 +1,12 @@
+mod picker;
+
 use clap::{Parser, Subcommand};
 use console::{strip_ansi_codes, style};
 use serde::Deserialize;
-use skim::prelude::{Skim, SkimItemReader, SkimItemReaderOption, SkimOptionsBuilder};
-use skim::tui::options::TuiLayout;
-use skim::tui::statusline::InfoDisplay;
-use skim::tui::BorderType;
 use std::collections::HashSet;
 use std::error::Error;
 use std::ffi::OsStr;
-use std::io::{self, Cursor, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -82,7 +80,7 @@ struct Cli {
     #[arg(
         long,
         global = true,
-        help = "use the external tv binary instead of the embedded skim picker"
+        help = "use the external tv binary instead of the built-in picker"
     )]
     tv: bool,
 
@@ -296,38 +294,6 @@ fn select_with_tv(items: &[String], header: &str) -> Result<Option<String>, Box<
     Ok((!result.is_empty()).then_some(result))
 }
 
-// Mirrors tv's default look: rounded border, prompt-on-top layout, and tv's
-// palette re-created from terminal-native ANSI indices (8 gray, 2 green,
-// 9 red, 10 bright green, 12 bright blue) instead of skim's own theme.
-const TV_LIKE_COLORS: &str =
-    "border:8,header:2:bold,prompt:9:bold,info:9:italic,fg+:10,bg+:8,hl+:10,hl:12,normal:12,cursor:-1,selected:-1";
-
-fn select_with_skim(items: &[String], header: &str) -> Option<String> {
-    let options = SkimOptionsBuilder::default()
-        .header(header)
-        .border(BorderType::Rounded)
-        .layout(TuiLayout::Reverse)
-        .info(InfoDisplay::InlineRight)
-        .color(TV_LIKE_COLORS)
-        .build()
-        .expect("failed to build skim options");
-
-    let reader_option = SkimItemReaderOption::default().ansi(true).build();
-    let source =
-        SkimItemReader::new(reader_option).of_bufread(Cursor::new(items.join("\n").into_bytes()));
-
-    let output = Skim::run_with(options, Some(source)).ok()?;
-
-    if output.is_abort {
-        return None;
-    }
-
-    output
-        .selected_items
-        .first()
-        .map(|item| item.output().to_string())
-}
-
 // Returns (name, path) pairs for every project, deduplicated by path and
 // sorted case-insensitively by name.
 fn collect_projects(
@@ -501,7 +467,7 @@ fn open_entry(
     let selection = if use_tv {
         select_with_tv(&display_options, header)?
     } else {
-        select_with_skim(&display_options, header)
+        picker::select(&display_options, header)?
     };
     let Some(selection) = selection else {
         eprintln!("no selection made");
