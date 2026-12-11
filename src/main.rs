@@ -7,8 +7,8 @@ mod tmux;
 use clap::{Parser, Subcommand};
 use config::load_config;
 use projects::{
-    collect_projects, count_suffix, entry_directories, latest_session, list_worktrees,
-    session_state, sessions_in, SessionState,
+    collect_projects, count_suffix, into_entries, latest_session, list_worktrees, session_state,
+    sessions_in, Entry, SessionState,
 };
 use select::{colorize, pick};
 use std::env;
@@ -96,31 +96,33 @@ fn select_window(use_tv: bool) -> Result<(), Box<dyn Error>> {
 // With `with_worktrees`, an entry owns the sessions of all its worktrees and
 // selecting it resumes the most recently viewed one.
 fn open_entry(
-    entries: &[(String, PathBuf)],
+    pairs: Vec<(String, PathBuf)>,
     use_tv: bool,
     header: &str,
     with_worktrees: bool,
 ) -> Result<(), Box<dyn Error>> {
     let sessions = tmux_list_sessions()?;
     let attached = tmux_attached_session_name()?;
-    let directories = entry_directories(entries, with_worktrees);
+    let entries = into_entries(pairs, with_worktrees);
     let options: Vec<String> = entries
         .iter()
-        .zip(&directories)
-        .map(|((name, _), dirs)| {
-            let state = session_state(dirs, &sessions, &attached);
+        .map(|entry| {
+            let state = session_state(&entry.directories, &sessions, &attached);
             let suffix = match with_worktrees {
-                true => count_suffix(sessions_in(dirs, &sessions).len()),
+                true => count_suffix(sessions_in(&entry.directories, &sessions).len()),
                 false => String::new(),
             };
             // The count stays uncolored; only the name carries the session state color.
-            format!("{}{suffix}", colorize(name.clone(), state))
+            format!("{}{suffix}", colorize(entry.name.clone(), state))
         })
         .collect();
-    let index = pick(&options, header, use_tv)?;
-    let (name, path) = &entries[index];
+    let Entry {
+        name,
+        path,
+        directories,
+    } = &entries[pick(&options, header, use_tv)?];
 
-    let target = match latest_session(&directories[index], &sessions) {
+    let target = match latest_session(directories, &sessions) {
         Some(session) => session.name.clone(),
         None => {
             tmux_create_session(name, path)?;
@@ -148,7 +150,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some(Commands::Windows) => return select_window(use_tv),
         Some(Commands::Worktrees) => {
             let entries = list_worktrees(&env::current_dir()?)?;
-            return open_entry(&entries, use_tv, "Worktrees", false);
+            return open_entry(entries, use_tv, "Worktrees", false);
         }
         None => {}
     }
@@ -167,5 +169,5 @@ fn main() -> Result<(), Box<dyn Error>> {
         .collect();
 
     let entries = collect_projects(&directories, &projects)?;
-    open_entry(&entries, use_tv, "Projects", true)
+    open_entry(entries, use_tv, "Projects", true)
 }

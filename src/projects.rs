@@ -176,24 +176,40 @@ pub fn count_suffix(open_sessions: usize) -> String {
     }
 }
 
-pub fn entry_directories(entries: &[(String, PathBuf)], with_worktrees: bool) -> Vec<Vec<PathBuf>> {
-    if !with_worktrees {
-        return entries
+pub struct Entry {
+    pub name: String,
+    pub path: PathBuf,
+    // Directories whose sessions belong to this entry.
+    pub directories: Vec<PathBuf>,
+}
+
+pub fn into_entries(pairs: Vec<(String, PathBuf)>, with_worktrees: bool) -> Vec<Entry> {
+    let directories: Vec<Vec<PathBuf>> = match with_worktrees {
+        false => pairs
             .iter()
             .map(|(_, path)| vec![canonical(path)])
-            .collect();
-    }
-    // One git call per project; run them in parallel to keep the picker snappy.
-    thread::scope(|scope| {
-        let handles: Vec<_> = entries
-            .iter()
-            .map(|(_, path)| scope.spawn(|| project_directories(path)))
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("worktree lookup panicked"))
-            .collect()
-    })
+            .collect(),
+        // One git call per project; run them in parallel to keep the picker snappy.
+        true => thread::scope(|scope| {
+            let handles: Vec<_> = pairs
+                .iter()
+                .map(|(_, path)| scope.spawn(|| project_directories(path)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("worktree lookup panicked"))
+                .collect()
+        }),
+    };
+    pairs
+        .into_iter()
+        .zip(directories)
+        .map(|((name, path), directories)| Entry {
+            name,
+            path,
+            directories,
+        })
+        .collect()
 }
 
 #[cfg(test)]
