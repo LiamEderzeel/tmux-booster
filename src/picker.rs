@@ -18,6 +18,11 @@ const BRIGHT_GREEN: Color = Color::Indexed(10);
 const RED: Color = Color::Indexed(9);
 const BLUE: Color = Color::Indexed(12);
 
+// Modified keys are shortcuts, never text.
+const TYPING_BLOCKERS: KeyModifiers = KeyModifiers::CONTROL
+    .union(KeyModifiers::ALT)
+    .union(KeyModifiers::SUPER);
+
 struct Match {
     index: usize,
     positions: Vec<u32>,
@@ -191,7 +196,7 @@ impl<'a> Picker<'a> {
                 self.query.pop();
                 self.refilter();
             }
-            KeyCode::Char(c) if !ctrl => {
+            KeyCode::Char(c) if !key.modifiers.intersects(TYPING_BLOCKERS) => {
                 self.query.push(c);
                 self.refilter();
             }
@@ -312,5 +317,13 @@ mod tests {
             press(&mut picker, KeyCode::Enter, KeyModifiers::NONE),
             Some(Some("beta".to_string()))
         );
+    }
+
+    #[test]
+    fn alt_characters_are_not_typed() {
+        let items = plain(&["alpha"]);
+        let mut picker = Picker::new(&items, "t");
+        press(&mut picker, KeyCode::Char('b'), KeyModifiers::ALT);
+        assert_eq!(picker.query, "");
     }
 }
