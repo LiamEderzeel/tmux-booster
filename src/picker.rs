@@ -164,11 +164,12 @@ impl<'a> Picker<'a> {
         frame.render_stateful_widget(list, list_area, &mut self.list);
     }
 
-    // Returns Some(result) once the user has chosen or aborted.
+    // Returns Some(result) once the user has chosen or aborted; Enter without a
+    // match keeps the picker open.
     fn handle_key(&mut self, key: KeyEvent) -> Option<Option<String>> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Enter => return Some(self.selected_item()),
+            KeyCode::Enter => return self.selected_item().map(Some),
             KeyCode::Esc => return Some(None),
             KeyCode::Char('c' | 'g') if ctrl => return Some(None),
             KeyCode::Up => self.move_selection(-1),
@@ -278,5 +279,38 @@ mod tests {
             .map(|span| span.style.fg == Some(BLUE))
             .collect();
         assert_eq!(styles, vec![false, true, false]);
+    }
+
+    fn press(
+        picker: &mut Picker,
+        code: KeyCode,
+        modifiers: KeyModifiers,
+    ) -> Option<Option<String>> {
+        picker.handle_key(KeyEvent::new(code, modifiers))
+    }
+
+    fn type_query(picker: &mut Picker, query: &str) {
+        for c in query.chars() {
+            press(picker, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+    }
+
+    #[test]
+    fn enter_without_matches_keeps_picker_open() {
+        let items = plain(&["alpha"]);
+        let mut picker = Picker::new(&items, "t");
+        type_query(&mut picker, "zzz");
+        assert_eq!(press(&mut picker, KeyCode::Enter, KeyModifiers::NONE), None);
+    }
+
+    #[test]
+    fn enter_returns_selected_item() {
+        let items = plain(&["alpha", "beta"]);
+        let mut picker = Picker::new(&items, "t");
+        type_query(&mut picker, "bet");
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter, KeyModifiers::NONE),
+            Some(Some("beta".to_string()))
+        );
     }
 }
