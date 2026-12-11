@@ -254,6 +254,15 @@ fn parse_windows(raw: &str) -> Vec<Window> {
         .collect()
 }
 
+impl Window {
+    fn state(&self) -> SessionState {
+        match self.active {
+            true => SessionState::Attached,
+            false => SessionState::Idle,
+        }
+    }
+}
+
 fn select_window(use_tv: bool) -> Result<(), Box<dyn Error>> {
     let output = Command::new("tmux")
         .args([
@@ -270,28 +279,12 @@ fn select_window(use_tv: bool) -> Result<(), Box<dyn Error>> {
         .iter()
         .map(|w| format!("{}: {}", w.index, w.name))
         .collect();
-    let states: Vec<SessionState> = windows
+    let options: Vec<String> = windows
         .iter()
-        .map(|w| match w.active {
-            true => SessionState::Attached,
-            false => SessionState::Idle,
-        })
+        .zip(&labels)
+        .map(|(w, label)| colorize(label.clone(), w.state()))
         .collect();
-    let options = colorize_names(labels.clone(), &states);
-    let selection = if use_tv {
-        select_with_tv(&options, "Windows")?
-    } else {
-        picker::select(&options, "Windows")?
-    };
-    let Some(selection) = selection else {
-        eprintln!("no selection made");
-        std::process::exit(1);
-    };
-    let clean_selection = strip_ansi_codes(&selection);
-    let Some(index) = labels.iter().position(|label| *label == clean_selection) else {
-        eprintln!("no index found for selected option");
-        std::process::exit(1)
-    };
+    let index = pick(&options, &labels, "Windows", use_tv)?;
     run_tmux(["select-window", "-t", &format!(":{}", windows[index].index)])?;
     Ok(())
 }
@@ -314,18 +307,33 @@ enum SessionState {
     Idle,
 }
 
-fn colorize_names(names: Vec<String>, states: &[SessionState]) -> Vec<String> {
-    names
-        .into_iter()
-        .zip(states)
-        .map(|(name, state)| match state {
-            // Force styling: console disables colors when stdout isn't a tty,
-            // but these strings are fed to the picker, not printed directly.
-            SessionState::Attached => style(name).yellow().force_styling(true).to_string(),
-            SessionState::Live => style(name).green().force_styling(true).to_string(),
-            SessionState::Idle => name,
-        })
-        .collect()
+fn colorize(name: String, state: SessionState) -> String {
+    match state {
+        // Force styling: console disables colors when stdout isn't a tty,
+        // but these strings are fed to the picker, not printed directly.
+        SessionState::Attached => style(name).yellow().force_styling(true).to_string(),
+        SessionState::Live => style(name).green().force_styling(true).to_string(),
+        SessionState::Idle => name,
+    }
+}
+
+// Returns the index of the chosen label. `options` are the styled strings shown
+// to the user; `labels` are their plain counterparts.
+fn pick(
+    options: &[String],
+    labels: &[String],
+    header: &str,
+    use_tv: bool,
+) -> Result<usize, Box<dyn Error>> {
+    if !use_tv {
+        return picker::select(options, header)?.ok_or_else(|| "no selection made".into());
+    }
+    let selection = select_with_tv(options, header)?.ok_or("no selection made")?;
+    let clean_selection = strip_ansi_codes(&selection);
+    labels
+        .iter()
+        .position(|label| *label == clean_selection)
+        .ok_or_else(|| "no index found for selected option".into())
 }
 
 fn select_with_tv(items: &[String], header: &str) -> Result<Option<String>, Box<dyn Error>> {
@@ -504,45 +512,23 @@ fn open_entry(
     let sessions = tmux_list_sessions()?;
     let attached = tmux_attached_session_name()?;
     let directories = entry_directories(entries, with_worktrees);
-    let states: Vec<SessionState> = directories
+    let (labels, options): (Vec<String>, Vec<String>) = entries
         .iter()
-        .map(|dirs| session_state(dirs, &sessions, &attached))
-        .collect();
-    let names: Vec<String> = entries.iter().map(|(name, _)| name.clone()).collect();
-    let suffixes: Vec<String> = directories
-        .iter()
-        .map(|dirs| match with_worktrees {
-            true => count_suffix(sessions_in(dirs, &sessions).len()),
-            false => String::new(),
+        .zip(&directories)
+        .map(|((name, _), dirs)| {
+            let state = session_state(dirs, &sessions, &attached);
+            let suffix = match with_worktrees {
+                true => count_suffix(sessions_in(dirs, &sessions).len()),
+                false => String::new(),
+            };
+            // The count stays uncolored; only the name carries the session state color.
+            (
+                format!("{name}{suffix}"),
+                format!("{}{suffix}", colorize(name.clone(), state)),
+            )
         })
-        .collect();
-    // The count stays uncolored; only the name carries the session state color.
-    let display_options: Vec<String> = colorize_names(names.clone(), &states)
-        .into_iter()
-        .zip(&suffixes)
-        .map(|(colored, suffix)| format!("{}{}", colored, suffix))
-        .collect();
-    let labels: Vec<String> = names
-        .iter()
-        .zip(&suffixes)
-        .map(|(name, suffix)| format!("{}{}", name, suffix))
-        .collect();
-    let selection = if use_tv {
-        select_with_tv(&display_options, header)?
-    } else {
-        picker::select(&display_options, header)?
-    };
-    let Some(selection) = selection else {
-        eprintln!("no selection made");
-        std::process::exit(1);
-    };
-
-    let clean_selection = strip_ansi_codes(&selection);
-
-    let Some(index) = labels.iter().position(|label| *label == clean_selection) else {
-        eprintln!("no index found for selected option");
-        std::process::exit(1)
-    };
+        .unzip();
+    let index = pick(&options, &labels, header, use_tv)?;
     let (name, path) = &entries[index];
 
     let target = match latest_session(&directories[index], &sessions) {
@@ -633,33 +619,21 @@ mod tests {
     }
 
     #[test]
-    fn colorize_names_marks_attached_and_live_sessions() {
-        let names = vec![
-            "a/attached".to_string(),
-            "a/live".to_string(),
-            "a/idle".to_string(),
-        ];
-        let states = [
-            SessionState::Attached,
-            SessionState::Live,
-            SessionState::Idle,
-        ];
-
-        let colored = colorize_names(names.clone(), &states);
+    fn colorize_marks_attached_and_live_sessions() {
+        let attached = colorize("a/attached".into(), SessionState::Attached);
+        let live = colorize("a/live".into(), SessionState::Live);
 
         assert_eq!(
-            colored[0],
+            attached,
             style("a/attached").yellow().force_styling(true).to_string()
         );
         assert_eq!(
-            colored[1],
+            live,
             style("a/live").green().force_styling(true).to_string()
         );
-        assert_eq!(colored[2], "a/idle");
+        assert_eq!(colorize("a/idle".into(), SessionState::Idle), "a/idle");
         // The selection is matched back to a project after stripping colors.
-        for (colored, name) in colored.iter().zip(&names) {
-            assert_eq!(strip_ansi_codes(colored), name.as_str());
-        }
+        assert_eq!(strip_ansi_codes(&attached), "a/attached");
     }
 
     #[test]

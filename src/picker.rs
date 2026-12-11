@@ -134,9 +134,8 @@ impl<'a> Picker<'a> {
         self.selected = (self.selected as isize + delta).clamp(0, last) as usize;
     }
 
-    fn selected_item(&self) -> Option<String> {
-        let index = self.matches.get(self.selected)?.index;
-        Some(self.items[index].clone())
+    fn selected_index(&self) -> Option<usize> {
+        Some(self.matches.get(self.selected)?.index)
     }
 
     fn draw(&mut self, frame: &mut Frame) {
@@ -200,10 +199,10 @@ impl<'a> Picker<'a> {
 
     // Returns Some(result) once the user has chosen or aborted; Enter without a
     // match keeps the picker open.
-    fn handle_key(&mut self, key: KeyEvent) -> Option<Option<String>> {
+    fn handle_key(&mut self, key: KeyEvent) -> Option<Option<usize>> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Enter => return self.selected_item().map(Some),
+            KeyCode::Enter => return self.selected_index().map(Some),
             KeyCode::Esc => return Some(None),
             KeyCode::Char('c' | 'g') if ctrl => return Some(None),
             KeyCode::Up => self.move_selection(-1),
@@ -234,7 +233,7 @@ impl<'a> Picker<'a> {
         None
     }
 
-    fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<Option<String>> {
+    fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<Option<usize>> {
         loop {
             terminal.draw(|frame| self.draw(frame))?;
             let Event::Key(key) = event::read()? else {
@@ -250,8 +249,8 @@ impl<'a> Picker<'a> {
     }
 }
 
-// Returns the chosen item as passed in (ANSI codes included), or None on abort.
-pub fn select(items: &[String], title: &str) -> io::Result<Option<String>> {
+// Returns the index of the chosen item, or None on abort.
+pub fn select(items: &[String], title: &str) -> io::Result<Option<usize>> {
     let mut terminal = ratatui::init();
     let result = Picker::new(items, title).run(&mut terminal);
     ratatui::restore();
@@ -315,11 +314,7 @@ mod tests {
         assert_eq!(styles, vec![false, true, false]);
     }
 
-    fn press(
-        picker: &mut Picker,
-        code: KeyCode,
-        modifiers: KeyModifiers,
-    ) -> Option<Option<String>> {
+    fn press(picker: &mut Picker, code: KeyCode, modifiers: KeyModifiers) -> Option<Option<usize>> {
         picker.handle_key(KeyEvent::new(code, modifiers))
     }
 
@@ -344,7 +339,7 @@ mod tests {
         type_query(&mut picker, "bet");
         assert_eq!(
             press(&mut picker, KeyCode::Enter, KeyModifiers::NONE),
-            Some(Some("beta".to_string()))
+            Some(Some(1))
         );
     }
 
@@ -445,9 +440,9 @@ mod tests {
         let items = plain(&["settings/backup", "tmux-booster"]);
         let mut picker = Picker::new(&items, "t");
         type_query(&mut picker, "tb");
-        assert_eq!(picker.selected_item().as_deref(), Some("tmux-booster"));
+        assert_eq!(picker.selected_index(), Some(1));
         press(&mut picker, KeyCode::Down, KeyModifiers::NONE);
-        assert_eq!(picker.selected_item().as_deref(), Some("settings/backup"));
+        assert_eq!(picker.selected_index(), Some(0));
     }
 
     #[test]
